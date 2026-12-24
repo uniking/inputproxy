@@ -2,6 +2,8 @@ import { useRef, useState } from "react";
 import { api } from "../api";
 import type { AppSnapshot, RouteReason } from "../types";
 
+const PRESS_ENTER_STORAGE_KEY = "input_proxy_press_enter";
+
 interface SentItem {
   id: string;
   text: string;
@@ -32,7 +34,9 @@ function reasonLabel(reason: RouteReason): { text: string; tone: string } {
 
 export function SenderView({ snapshot, onSnapshotChange }: SenderViewProps) {
   const [text, setText] = useState("");
-  const [pressEnter, setPressEnter] = useState(false);
+  const [pressEnter, setPressEnter] = useState<boolean>(() => {
+    return localStorage.getItem(PRESS_ENTER_STORAGE_KEY) === "true";
+  });
   const [sending, setSending] = useState(false);
   const [showPeers, setShowPeers] = useState(false);
   const [manualIp, setManualIp] = useState("");
@@ -265,7 +269,11 @@ export function SenderView({ snapshot, onSnapshotChange }: SenderViewProps) {
             <input
               type="checkbox"
               checked={pressEnter}
-              onChange={(e) => setPressEnter(e.target.checked)}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setPressEnter(checked);
+                localStorage.setItem(PRESS_ENTER_STORAGE_KEY, String(checked));
+              }}
             />
             输入后回车
           </label>

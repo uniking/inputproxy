@@ -1,3 +1,4 @@
+mod autostart;
 mod client;
 mod discovery;
 mod engine;
@@ -378,26 +379,58 @@ async fn clear_received_logs(state: State<'_, Arc<AppState>>) -> Result<AppSnaps
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn setup_desktop_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
+    #[cfg(target_os = "windows")]
+    use tauri::menu::CheckMenuItem;
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri::Manager;
 
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    #[cfg(target_os = "windows")]
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "开机自启动",
+        true,
+        autostart::is_autostart_enabled(),
+        None::<&str>,
+    )?;
+    let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 InputProxy", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-    let mut builder = TrayIconBuilder::new().menu(&menu).tooltip("InputProxy");
+    #[cfg(target_os = "windows")]
+    let menu = Menu::with_items(app, &[&show_item, &autostart_item, &separator, &quit_item])?;
+    #[cfg(not(target_os = "windows"))]
+    let menu = Menu::with_items(app, &[&show_item, &separator, &quit_item])?;
+
+    #[cfg(target_os = "windows")]
+    let autostart_item_for_event = autostart_item.clone();
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("InputProxy");
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 
     builder
-        .on_menu_event(|app, event| match event.id.as_ref() {
+        .on_menu_event(move |app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
+            }
+            #[cfg(target_os = "windows")]
+            "autostart" => {
+                let target_enabled = !autostart::is_autostart_enabled();
+                if let Err(err) = autostart::set_autostart_enabled(target_enabled) {
+                    tracing::warn!("failed to toggle autostart: {}", err);
+                }
+                let actual = autostart::is_autostart_enabled();
+                let _ = autostart_item_for_event.set_checked(actual);
             }
             "quit" => {
                 app.exit(0);
@@ -413,6 +446,7 @@ fn setup_desktop_tray(app: &tauri::App) -> tauri::Result<()> {
             {
                 let app = tray.app_handle();
                 if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
@@ -431,8 +465,17 @@ pub fn run() {
 
     let app_state = Arc::new(AppState::new());
 
-    tauri::Builder::default()
-        .manage(Arc::clone(&app_state))
+    let builder = tauri::Builder::default().manage(Arc::clone(&app_state));
+
+    #[cfg(target_os = "windows")]
+    let builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    });
+
+    builder
         .setup(move |_app| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
