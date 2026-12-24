@@ -1,4 +1,4 @@
-import { http, socket } from '@kit.NetworkKit';
+import { connection, http, socket } from '@kit.NetworkKit';
 import { wifiManager } from '@kit.ConnectivityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -27,6 +27,8 @@ import {
 
 const DOMAIN = 0x0000;
 const TAG = 'InputProxyService';
+const RECOVERY_COOLDOWN_MS = 2000;
+const MAX_CONSECUTIVE_SEND_ERRORS = 3;
 
 interface CommandArgs {
   mode?: AppMode;
@@ -65,7 +67,14 @@ export class ProxyService {
 
   private udpSocket: socket.UDPSocket | null = null;
   private broadcastTimer: number = -1;
-  private started: boolean = false;
+  private burstTimers: number[] = [];
+  private recoveryTimer: number = -1;
+  private netConn: connection.NetConnection | null = null;
+
+  private foreground: boolean = false;
+  private generation: number = 0;
+  private consecutiveSendErrors: number = 0;
+  private lastRestartMs: number = 0;
 
   constructor() {
     try {
@@ -82,28 +91,149 @@ export class ProxyService {
   }
 
   public start(): void {
-    if (this.started) {
+    this.registerNetListener();
+    this.onForeground();
+  }
+
+  public onForeground(): void {
+    if (this.foreground && this.udpSocket !== null) {
+      this.broadcastAndUnicast();
       return;
     }
-    this.started = true;
-    this.initUdpDiscovery();
+    this.foreground = true;
+    hilog.info(DOMAIN, TAG, 'App entered foreground, starting discovery');
+    this.restartDiscovery('foreground');
+  }
+
+  public onBackground(): void {
+    if (!this.foreground) {
+      return;
+    }
+    this.foreground = false;
+    hilog.info(DOMAIN, TAG, 'App entered background, releasing UDP socket');
+    this.generation += 1;
+    this.teardownDiscovery();
   }
 
   public stop(): void {
-    this.started = false;
+    this.foreground = false;
+    this.generation += 1;
+    this.teardownDiscovery();
+    this.unregisterNetListener();
+  }
+
+  private registerNetListener(): void {
+    if (this.netConn !== null) {
+      return;
+    }
+    try {
+      const conn = connection.createNetConnection();
+      this.netConn = conn;
+      conn.on('netAvailable', () => {
+        if (this.foreground) {
+          hilog.info(DOMAIN, TAG, 'Network became available, scheduling discovery recovery');
+          this.scheduleRecovery('net_available');
+        }
+      });
+      conn.on('netConnectionPropertiesChange', () => {
+        if (this.foreground) {
+          hilog.info(DOMAIN, TAG, 'Network properties changed, scheduling discovery recovery');
+          this.scheduleRecovery('net_props_change');
+        }
+      });
+      conn.register((err) => {
+        if (err) {
+          hilog.warn(DOMAIN, TAG, 'NetConnection register error: %{public}s', JSON.stringify(err));
+        }
+      });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Failed to register NetConnection: %{public}s', String(err));
+    }
+  }
+
+  private unregisterNetListener(): void {
+    if (this.netConn === null) {
+      return;
+    }
+    const conn = this.netConn;
+    this.netConn = null;
+    try {
+      conn.unregister((err) => {
+        if (err) {
+          hilog.debug(DOMAIN, TAG, 'NetConnection unregister warning: %{public}s', JSON.stringify(err));
+        }
+      });
+    } catch (err) {
+      hilog.debug(DOMAIN, TAG, 'NetConnection unregister threw: %{public}s', String(err));
+    }
+  }
+
+  private clearTimers(): void {
     if (this.broadcastTimer !== -1) {
       clearInterval(this.broadcastTimer);
       this.broadcastTimer = -1;
     }
-    if (this.udpSocket !== null) {
-      try {
-        this.udpSocket.off('message');
-        this.udpSocket.close();
-      } catch (err) {
-        hilog.warn(DOMAIN, TAG, 'Failed to close UDP socket: %{public}s', String(err));
-      }
-      this.udpSocket = null;
+    if (this.recoveryTimer !== -1) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = -1;
     }
+    for (let i = 0; i < this.burstTimers.length; i++) {
+      clearTimeout(this.burstTimers[i]);
+    }
+    this.burstTimers = [];
+  }
+
+  private teardownDiscovery(): void {
+    this.clearTimers();
+    this.consecutiveSendErrors = 0;
+    if (this.udpSocket !== null) {
+      const oldSocket = this.udpSocket;
+      this.udpSocket = null;
+      try {
+        oldSocket.off('message');
+        oldSocket.off('error');
+        oldSocket.off('close');
+        oldSocket.close().catch((err: Error) => {
+          hilog.debug(DOMAIN, TAG, 'Close UDP socket warning: %{public}s', String(err));
+        });
+      } catch (err) {
+        hilog.debug(DOMAIN, TAG, 'Failed to close UDP socket: %{public}s', String(err));
+      }
+    }
+  }
+
+  private scheduleRecovery(reason: string): void {
+    if (!this.foreground) {
+      return;
+    }
+    const elapsed = nowMs() - this.lastRestartMs;
+    if (elapsed >= RECOVERY_COOLDOWN_MS) {
+      this.restartDiscovery(reason);
+      return;
+    }
+    if (this.recoveryTimer !== -1) {
+      return;
+    }
+    const delay = RECOVERY_COOLDOWN_MS - elapsed;
+    const expectedGen = this.generation;
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = -1;
+      if (this.foreground && this.generation === expectedGen) {
+        this.restartDiscovery(reason);
+      }
+    }, delay);
+  }
+
+  private restartDiscovery(reason: string): void {
+    if (!this.foreground) {
+      return;
+    }
+    this.lastRestartMs = nowMs();
+    this.generation += 1;
+    const gen = this.generation;
+    hilog.info(DOMAIN, TAG, 'Restarting UDP discovery (reason=%{public}s, gen=%{public}d)', reason, gen);
+    this.teardownDiscovery();
+    this.initUdpDiscovery(gen);
   }
 
   private currentGroupHash(): string {
@@ -128,13 +258,32 @@ export class ProxyService {
     };
   }
 
-  private async initUdpDiscovery(): Promise<void> {
+  private async initUdpDiscovery(gen: number): Promise<void> {
+    let udp: socket.UDPSocket | null = null;
     try {
-      const udp = socket.constructUDPSocketInstance();
-      this.udpSocket = udp;
+      udp = socket.constructUDPSocketInstance();
 
       udp.on('message', (info: socket.SocketMessageInfo) => {
+        if (this.generation !== gen || !this.foreground) {
+          return;
+        }
         this.handleUdpMessage(info);
+      });
+
+      udp.on('error', (err) => {
+        if (this.generation !== gen || !this.foreground) {
+          return;
+        }
+        hilog.warn(DOMAIN, TAG, 'UDP socket error (gen=%{public}d): %{public}s', gen, JSON.stringify(err));
+        this.scheduleRecovery('socket_error');
+      });
+
+      udp.on('close', () => {
+        if (this.generation !== gen || !this.foreground) {
+          return;
+        }
+        hilog.warn(DOMAIN, TAG, 'UDP socket closed unexpectedly (gen=%{public}d)', gen);
+        this.scheduleRecovery('socket_closed');
       });
 
       const bindAddr: socket.NetAddress = {
@@ -143,6 +292,18 @@ export class ProxyService {
         family: 1
       };
       await udp.bind(bindAddr);
+
+      if (this.generation !== gen || !this.foreground) {
+        try {
+          udp.off('message');
+          udp.off('error');
+          udp.off('close');
+          await udp.close();
+        } catch (_e) {
+          // ignore
+        }
+        return;
+      }
 
       const extraOptions: socket.UDPExtraOptions = {
         broadcast: true,
@@ -154,22 +315,57 @@ export class ProxyService {
         hilog.warn(DOMAIN, TAG, 'setExtraOptions warning: %{public}s', String(optErr));
       }
 
-      // Rapid startup bursts
-      this.broadcastAndUnicast();
-      setTimeout(() => {
-        if (this.started) {
-          this.broadcastAndUnicast();
+      if (this.generation !== gen || !this.foreground) {
+        try {
+          udp.off('message');
+          udp.off('error');
+          udp.off('close');
+          await udp.close();
+        } catch (_e) {
+          // ignore
         }
-      }, 200);
+        return;
+      }
+
+      this.udpSocket = udp;
+      this.consecutiveSendErrors = 0;
+
+      // Rapid bursts (0ms, 200ms, 500ms) for instant discovery on launch & resume
+      this.broadcastAndUnicast();
+      const burstDelays: number[] = [200, 500];
+      for (let i = 0; i < burstDelays.length; i++) {
+        const t = setTimeout(() => {
+          if (this.generation === gen && this.foreground) {
+            this.broadcastAndUnicast();
+          }
+        }, burstDelays[i]);
+        this.burstTimers.push(t);
+      }
 
       this.broadcastTimer = setInterval(() => {
+        if (this.generation !== gen || !this.foreground) {
+          return;
+        }
         this.broadcastAndUnicast();
         this.pruneStalePeers();
       }, BROADCAST_INTERVAL_MS);
 
-      hilog.info(DOMAIN, TAG, 'UDP discovery started on port %{public}d', DISCOVERY_PORT);
+      hilog.info(DOMAIN, TAG, 'UDP discovery bound on port %{public}d (gen=%{public}d)', DISCOVERY_PORT, gen);
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'Failed to start UDP discovery: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'Failed to init UDP discovery (gen=%{public}d): %{public}s', gen, String(err));
+      if (udp !== null) {
+        try {
+          udp.off('message');
+          udp.off('error');
+          udp.off('close');
+          udp.close().catch(() => {});
+        } catch (_e) {
+          // ignore
+        }
+      }
+      if (this.generation === gen && this.foreground) {
+        this.scheduleRecovery('init_failed');
+      }
     }
   }
 
@@ -246,9 +442,11 @@ export class ProxyService {
   }
 
   private sendUdpJson(address: string, packet: DiscoveryPacket): void {
-    if (this.udpSocket === null) {
+    const activeSocket = this.udpSocket;
+    if (activeSocket === null || !this.foreground) {
       return;
     }
+    const gen = this.generation;
     try {
       const payload = utf8Encode(JSON.stringify(packet));
       const sendOpts: socket.UDPSendOptions = {
@@ -259,16 +457,35 @@ export class ProxyService {
           family: 1
         }
       };
-      this.udpSocket.send(sendOpts).catch((err: Error) => {
-        hilog.debug(DOMAIN, TAG, 'UDP send to %{public}s failed: %{public}s', address, String(err));
-      });
+      activeSocket.send(sendOpts)
+        .then(() => {
+          if (this.generation === gen) {
+            this.consecutiveSendErrors = 0;
+          }
+        })
+        .catch((err: Error) => {
+          if (this.generation !== gen || !this.foreground) {
+            return;
+          }
+          hilog.debug(DOMAIN, TAG, 'UDP send to %{public}s failed: %{public}s', address, String(err));
+          this.consecutiveSendErrors += 1;
+          if (this.consecutiveSendErrors >= MAX_CONSECUTIVE_SEND_ERRORS) {
+            this.consecutiveSendErrors = 0;
+            this.scheduleRecovery('send_failures');
+          }
+        });
     } catch (err) {
-      hilog.debug(DOMAIN, TAG, 'UDP send error: %{public}s', String(err));
+      hilog.debug(DOMAIN, TAG, 'UDP send threw: %{public}s', String(err));
+      this.consecutiveSendErrors += 1;
+      if (this.consecutiveSendErrors >= MAX_CONSECUTIVE_SEND_ERRORS) {
+        this.consecutiveSendErrors = 0;
+        this.scheduleRecovery('send_exception');
+      }
     }
   }
 
   private broadcastAndUnicast(): void {
-    if (this.udpSocket === null) {
+    if (this.udpSocket === null || !this.foreground) {
       return;
     }
     const packet = this.buildDiscoveryPacket();

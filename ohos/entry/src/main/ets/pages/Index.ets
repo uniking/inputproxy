@@ -82,6 +82,14 @@ struct Index {
     this.service.start();
   }
 
+  onPageShow(): void {
+    this.service.onForeground();
+  }
+
+  onPageHide(): void {
+    this.service.onBackground();
+  }
+
   aboutToDisappear(): void {
     this.service.stop();
   }
