@@ -146,4 +146,5 @@ mod imp {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub use imp::{is_autostart_enabled, set_autostart_enabled};
