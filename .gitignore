@@ -3,6 +3,14 @@ dist/
 release/
 src-tauri/target/
 src-tauri/gen/
+.hvigor/
+ohos/.hvigor/
+ohos/.idea/
+ohos/oh_modules/
+ohos/entry/oh_modules/
+ohos/entry/build/
+ohos/entry/src/main/resources/rawfile/web/
+ohos/local.properties
 design/extracted-exe-icon.png
 design/app-icon-orig.png
 .DS_Store

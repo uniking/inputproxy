@@ -1,0 +1,7 @@
+{
+  "modelVersion": "6.0.2",
+  "version": "0.2.0",
+  "description": "InputProxy for HarmonyOS",
+  "dependencies": {},
+  "devDependencies": {}
+}

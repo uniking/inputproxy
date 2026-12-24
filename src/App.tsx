@@ -66,7 +66,7 @@ export function App() {
       <header className="topbar">
         <div className="brand">
           <img
-            src="/icon.png"
+            src="./icon.png"
             alt="InputProxy"
             style={{ width: 22, height: 22, borderRadius: 6 }}
           />

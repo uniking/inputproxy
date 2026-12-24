@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "InputProxy LAN input method proxy"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "InputProxy main ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "InputProxy"
+    }
+  ]
+}

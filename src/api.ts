@@ -1,10 +1,80 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import type {
   AppMode,
   AppSnapshot,
   InjectionStrategy,
   InputResponse,
 } from "./types";
+
+interface OhosBridge {
+  invoke(callId: string, cmd: string, argsJson: string): void;
+}
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (reason?: unknown) => void;
+}
+
+declare global {
+  interface Window {
+    __INPUT_PROXY_OHOS__?: OhosBridge;
+    __INPUT_PROXY_OHOS_RESOLVE__?: (
+      callId: string,
+      ok: boolean,
+      payloadJson: string
+    ) => void;
+  }
+}
+
+const ohosPending = new Map<string, PendingCall>();
+let ohosCallSeq = 0;
+
+if (typeof window !== "undefined") {
+  window.__INPUT_PROXY_OHOS_RESOLVE__ = (
+    callId: string,
+    ok: boolean,
+    payloadJson: string
+  ) => {
+    const entry = ohosPending.get(callId);
+    if (!entry) return;
+    ohosPending.delete(callId);
+    try {
+      const parsed = JSON.parse(payloadJson);
+      if (ok) {
+        entry.resolve(parsed);
+      } else {
+        entry.reject(typeof parsed === "string" ? parsed : String(parsed));
+      }
+    } catch {
+      if (ok) {
+        entry.resolve(payloadJson);
+      } else {
+        entry.reject(payloadJson);
+      }
+    }
+  };
+}
+
+function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const bridge =
+    typeof window !== "undefined" ? window.__INPUT_PROXY_OHOS__ : undefined;
+  if (bridge && typeof bridge.invoke === "function") {
+    return new Promise<T>((resolve, reject) => {
+      const callId = `c_${++ohosCallSeq}`;
+      ohosPending.set(callId, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      });
+      try {
+        bridge.invoke(callId, cmd, JSON.stringify(args ?? {}));
+      } catch (err) {
+        ohosPending.delete(callId);
+        reject(err instanceof Error ? err.message : String(err));
+      }
+    });
+  }
+  return tauriInvoke<T>(cmd, args);
+}
 
 export const api = {
   getSnapshot: () => invoke<AppSnapshot>("get_snapshot"),

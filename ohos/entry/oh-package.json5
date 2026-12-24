@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.2.0",
+  "description": "InputProxy HarmonyOS entry module",
+  "main": "",
+  "author": "InputProxy",
+  "license": "MIT",
+  "dependencies": {}
+}
