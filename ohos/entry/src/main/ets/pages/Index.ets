@@ -84,10 +84,23 @@ struct Index {
 
   onPageShow(): void {
     this.service.onForeground();
+    this.notifyWebVisibility(false);
   }
 
   onPageHide(): void {
     this.service.onBackground();
+    this.notifyWebVisibility(true);
+  }
+
+  private notifyWebVisibility(hidden: boolean): void {
+    const js = `window.__INPUT_PROXY_NATIVE_VISIBILITY__ && window.__INPUT_PROXY_NATIVE_VISIBILITY__(${hidden ? 'true' : 'false'})`;
+    try {
+      this.controller.runJavaScript(js).catch((err: Error) => {
+        hilog.debug(DOMAIN, TAG, 'notifyWebVisibility failed: %{public}s', String(err));
+      });
+    } catch (err) {
+      hilog.debug(DOMAIN, TAG, 'notifyWebVisibility threw: %{public}s', String(err));
+    }
   }
 
   aboutToDisappear(): void {

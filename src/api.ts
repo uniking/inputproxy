@@ -79,6 +79,9 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 export const api = {
   getSnapshot: () => invoke<AppSnapshot>("get_snapshot"),
 
+  setBackgroundSuspended: (suspended: boolean) =>
+    invoke<void>("set_background_suspended", { suspended }),
+
   setMode: (mode: AppMode) => invoke<AppSnapshot>("set_mode", { mode }),
 
   setDeviceName: (name: string) =>

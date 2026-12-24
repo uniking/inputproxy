@@ -8,8 +8,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, RwLock};
-use tracing::{debug, warn};
+use tokio::sync::{watch, Notify, RwLock};
+use tracing::{debug, info, warn};
 
 pub type PeerMap = Arc<RwLock<HashMap<String, PeerDevice>>>;
 
@@ -104,6 +104,7 @@ pub fn spawn_discovery_tasks<F>(
     own_device_id: String,
     peers: PeerMap,
     broadcast_notify: Arc<Notify>,
+    mut suspend_rx: watch::Receiver<bool>,
     build_packet: F,
 ) where
     F: Fn() -> DiscoveryPacket + Send + Sync + 'static,
@@ -111,114 +112,183 @@ pub fn spawn_discovery_tasks<F>(
     let build_packet = Arc::new(build_packet);
 
     tokio::spawn(async move {
-        let socket = match create_discovery_socket() {
-            Ok(s) => Arc::new(s),
-            Err(err) => {
-                warn!("Failed to bind UDP discovery socket on port {DISCOVERY_PORT}: {err}");
-                return;
+        loop {
+            // Park with zero timers and zero open sockets while background-suspended.
+            if *suspend_rx.borrow() {
+                info!("UDP discovery suspended (background power-save)");
+                while *suspend_rx.borrow() {
+                    if suspend_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                info!("UDP discovery resumed (foreground)");
             }
-        };
 
-        // Listener task with instant unicast reply to newly discovered peers
-        let recv_sock = Arc::clone(&socket);
-        let recv_peers = Arc::clone(&peers);
-        let recv_own_id = own_device_id.clone();
-        let recv_build_packet = Arc::clone(&build_packet);
-        tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            loop {
-                match recv_sock.recv_from(&mut buf).await {
-                    Ok((len, src_addr)) => {
-                        if let Ok(packet) = serde_json::from_slice::<DiscoveryPacket>(&buf[..len]) {
-                            if packet.protocol_version != PROTOCOL_VERSION
-                                || packet.device_id == recv_own_id
+            let socket = match create_discovery_socket() {
+                Ok(s) => Arc::new(s),
+                Err(err) => {
+                    warn!("Failed to bind UDP discovery socket on port {DISCOVERY_PORT}: {err}");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        res = suspend_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            // Listener task with instant unicast reply to newly discovered peers
+            let recv_sock = Arc::clone(&socket);
+            let recv_peers = Arc::clone(&peers);
+            let recv_own_id = own_device_id.clone();
+            let recv_build_packet = Arc::clone(&build_packet);
+            let recv_handle = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match recv_sock.recv_from(&mut buf).await {
+                        Ok((len, src_addr)) => {
+                            if let Ok(packet) =
+                                serde_json::from_slice::<DiscoveryPacket>(&buf[..len])
                             {
-                                continue;
-                            }
-                            let own_pkt = recv_build_packet();
-                            if packet.group_hash != own_pkt.group_hash {
-                                continue;
-                            }
-                            let now = now_ms();
-                            let ip_str = match src_addr {
-                                SocketAddr::V4(v4) => v4.ip().to_string(),
-                                SocketAddr::V6(v6) => v6.ip().to_string(),
-                            };
-                            let peer = PeerDevice {
-                                device_id: packet.device_id.clone(),
-                                device_name: packet.device_name,
-                                os: packet.os,
-                                ip: ip_str,
-                                http_port: packet.http_port,
-                                mode: packet.mode,
-                                input_ready: packet.input_ready,
-                                force_active: packet.force_active,
-                                active_app: packet.active_app,
-                                window_title: packet.window_title,
-                                last_active_ms: packet.last_active_ms,
-                                last_seen_ms: now,
-                                is_manual: false,
-                            };
+                                if packet.protocol_version != PROTOCOL_VERSION
+                                    || packet.device_id == recv_own_id
+                                {
+                                    continue;
+                                }
+                                let own_pkt = recv_build_packet();
+                                if packet.group_hash != own_pkt.group_hash {
+                                    continue;
+                                }
+                                let now = now_ms();
+                                let ip_str = match src_addr {
+                                    SocketAddr::V4(v4) => v4.ip().to_string(),
+                                    SocketAddr::V6(v6) => v6.ip().to_string(),
+                                };
+                                let peer = PeerDevice {
+                                    device_id: packet.device_id.clone(),
+                                    device_name: packet.device_name,
+                                    os: packet.os,
+                                    ip: ip_str,
+                                    http_port: packet.http_port,
+                                    mode: packet.mode,
+                                    input_ready: packet.input_ready,
+                                    force_active: packet.force_active,
+                                    active_app: packet.active_app,
+                                    window_title: packet.window_title,
+                                    last_active_ms: packet.last_active_ms,
+                                    last_seen_ms: now,
+                                    is_manual: false,
+                                };
 
-                            let is_new = {
-                                let mut map = recv_peers.write().await;
-                                let existed = map.contains_key(&packet.device_id);
-                                map.insert(packet.device_id, peer);
-                                !existed
-                            };
+                                let is_new = {
+                                    let mut map = recv_peers.write().await;
+                                    let existed = map.contains_key(&packet.device_id);
+                                    map.insert(packet.device_id, peer);
+                                    !existed
+                                };
 
-                            // Instantly unicast our own status back when we hear a new peer (<50ms discovery!)
-                            if is_new {
-                                if let SocketAddr::V4(v4) = src_addr {
-                                    let reply_addr =
-                                        SocketAddr::V4(SocketAddrV4::new(*v4.ip(), DISCOVERY_PORT));
-                                    let reply_pkt = recv_build_packet();
-                                    if let Ok(reply_bytes) = serde_json::to_vec(&reply_pkt) {
-                                        let _ = recv_sock.send_to(&reply_bytes, reply_addr).await;
+                                // Instantly unicast our own status back when we hear a new peer (<50ms discovery!)
+                                if is_new {
+                                    if let SocketAddr::V4(v4) = src_addr {
+                                        let reply_addr = SocketAddr::V4(SocketAddrV4::new(
+                                            *v4.ip(),
+                                            DISCOVERY_PORT,
+                                        ));
+                                        let reply_pkt = recv_build_packet();
+                                        if let Ok(reply_bytes) = serde_json::to_vec(&reply_pkt) {
+                                            let _ =
+                                                recv_sock.send_to(&reply_bytes, reply_addr).await;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    Err(err) => {
-                        debug!("UDP recv error: {err}");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Err(err) => {
+                            debug!("UDP recv error: {err}");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
                     }
                 }
-            }
-        });
-
-        // Rapid startup bursts (0ms, 150ms, 400ms) for instant discovery
-        for delay_ms in [0u64, 150, 250] {
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
-            let packet = build_packet();
-            if let Ok(payload) = serde_json::to_vec(&packet) {
-                broadcast_and_unicast(&socket, &peers, &payload).await;
-            }
-        }
-
-        // Periodic broadcaster + stale-peer pruner task
-        let mut interval = tokio::time::interval(Duration::from_millis(BROADCAST_INTERVAL_MS));
-
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = broadcast_notify.notified() => {}
-            }
-
-            let packet = build_packet();
-            if let Ok(payload) = serde_json::to_vec(&packet) {
-                broadcast_and_unicast(&socket, &peers, &payload).await;
-            }
-
-            // Prune timed-out non-manual peers
-            let now = now_ms();
-            let mut map = peers.write().await;
-            map.retain(|_, p| {
-                p.is_manual || now.saturating_sub(p.last_seen_ms) <= PEER_TIMEOUT_MS
             });
+
+            // Rapid startup / foreground-resume bursts (0ms, 150ms, 250ms) for instant discovery
+            let mut suspended = false;
+            for delay_ms in [0u64, 150, 250] {
+                if delay_ms > 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        res = suspend_rx.changed() => {
+                            if res.is_err() {
+                                recv_handle.abort();
+                                let _ = recv_handle.await;
+                                return;
+                            }
+                            if *suspend_rx.borrow() {
+                                suspended = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if *suspend_rx.borrow() {
+                    suspended = true;
+                    break;
+                }
+                let packet = build_packet();
+                if let Ok(payload) = serde_json::to_vec(&packet) {
+                    broadcast_and_unicast(&socket, &peers, &payload).await;
+                }
+            }
+
+            // Periodic broadcaster + stale-peer pruner task
+            if !suspended {
+                let mut interval =
+                    tokio::time::interval(Duration::from_millis(BROADCAST_INTERVAL_MS));
+                // Skip the immediate tick since the rapid burst above just sent packets.
+                interval.tick().await;
+
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {}
+                        _ = broadcast_notify.notified() => {}
+                        res = suspend_rx.changed() => {
+                            if res.is_err() {
+                                recv_handle.abort();
+                                let _ = recv_handle.await;
+                                return;
+                            }
+                            if *suspend_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
+                    if *suspend_rx.borrow() {
+                        break;
+                    }
+
+                    let packet = build_packet();
+                    if let Ok(payload) = serde_json::to_vec(&packet) {
+                        broadcast_and_unicast(&socket, &peers, &payload).await;
+                    }
+
+                    // Prune timed-out non-manual peers
+                    let now = now_ms();
+                    let mut map = peers.write().await;
+                    map.retain(|_, p| {
+                        p.is_manual || now.saturating_sub(p.last_seen_ms) <= PEER_TIMEOUT_MS
+                    });
+                }
+            }
+
+            // Abort listener and drop the UDP socket so incoming LAN traffic causes 0 CPU wakeups.
+            recv_handle.abort();
+            let _ = recv_handle.await;
+            drop(socket);
         }
     });
 }

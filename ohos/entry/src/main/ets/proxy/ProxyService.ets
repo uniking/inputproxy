@@ -31,6 +31,7 @@ const RECOVERY_COOLDOWN_MS = 2000;
 const MAX_CONSECUTIVE_SEND_ERRORS = 3;
 
 interface CommandArgs {
+  suspended?: boolean;
   mode?: AppMode;
   name?: string;
   passphrase?: string;
@@ -72,6 +73,8 @@ export class ProxyService {
   private netConn: connection.NetConnection | null = null;
 
   private foreground: boolean = false;
+  private initInProgress: boolean = false;
+  private pendingClose: Promise<void> = Promise.resolve();
   private generation: number = 0;
   private consecutiveSendErrors: number = 0;
   private lastRestartMs: number = 0;
@@ -96,9 +99,14 @@ export class ProxyService {
   }
 
   public onForeground(): void {
-    if (this.foreground && this.udpSocket !== null) {
-      this.broadcastAndUnicast();
-      return;
+    if (this.foreground) {
+      if (this.udpSocket !== null) {
+        this.broadcastAndUnicast();
+        return;
+      }
+      if (this.initInProgress) {
+        return;
+      }
     }
     this.foreground = true;
     hilog.info(DOMAIN, TAG, 'App entered foreground, starting discovery');
@@ -110,6 +118,7 @@ export class ProxyService {
       return;
     }
     this.foreground = false;
+    this.initInProgress = false;
     hilog.info(DOMAIN, TAG, 'App entered background, releasing UDP socket');
     this.generation += 1;
     this.teardownDiscovery();
@@ -193,7 +202,7 @@ export class ProxyService {
         oldSocket.off('message');
         oldSocket.off('error');
         oldSocket.off('close');
-        oldSocket.close().catch((err: Error) => {
+        this.pendingClose = oldSocket.close().catch((err: Error) => {
           hilog.debug(DOMAIN, TAG, 'Close UDP socket warning: %{public}s', String(err));
         });
       } catch (err) {
@@ -259,8 +268,15 @@ export class ProxyService {
   }
 
   private async initUdpDiscovery(gen: number): Promise<void> {
+    this.initInProgress = true;
     let udp: socket.UDPSocket | null = null;
     try {
+      // Wait for any previous socket close to finish so port 45678 is free before rebinding.
+      await this.pendingClose;
+      if (this.generation !== gen || !this.foreground) {
+        return;
+      }
+
       udp = socket.constructUDPSocketInstance();
 
       udp.on('message', (info: socket.SocketMessageInfo) => {
@@ -365,6 +381,10 @@ export class ProxyService {
       }
       if (this.generation === gen && this.foreground) {
         this.scheduleRecovery('init_failed');
+      }
+    } finally {
+      if (this.generation === gen) {
+        this.initInProgress = false;
       }
     }
   }
@@ -622,6 +642,12 @@ export class ProxyService {
     switch (cmd) {
       case 'get_snapshot':
         return JSON.stringify(this.getSnapshot());
+
+      case 'set_background_suspended': {
+        // HarmonyOS native onPageShow/onPageHide is the authoritative lifecycle source;
+        // ignore delayed WebView visibility events so they cannot tear down an active socket.
+        return JSON.stringify(null);
+      }
 
       case 'set_mode': {
         if (args.mode === 'sender' || args.mode === 'receiver') {

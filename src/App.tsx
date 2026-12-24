@@ -16,6 +16,67 @@ export function App() {
 
   useEffect(() => {
     let active = true;
+    let pollTimer: number | null = null;
+
+    const fetchSnapshot = () => {
+      api
+        .getSnapshot()
+        .then((snap) => {
+          if (active) setSnapshot(snap);
+        })
+        .catch(() => {});
+    };
+
+    const startPolling = () => {
+      if (pollTimer !== null) return;
+      pollTimer = window.setInterval(fetchSnapshot, 800);
+    };
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const applyVisibility = (hidden: boolean) => {
+      if (hidden) {
+        stopPolling();
+        api.setBackgroundSuspended(true).catch(() => {});
+      } else {
+        api.setBackgroundSuspended(false).catch(() => {});
+        fetchSnapshot();
+        startPolling();
+      }
+    };
+
+    const isOhos = Boolean(
+      (window as Window & { __INPUT_PROXY_OHOS__?: unknown }).__INPUT_PROXY_OHOS__
+    );
+    const winWithNative = window as Window & {
+      __INPUT_PROXY_NATIVE_VISIBILITY__?: (hidden: boolean) => void;
+    };
+    winWithNative.__INPUT_PROXY_NATIVE_VISIBILITY__ = (hidden: boolean) => {
+      applyVisibility(hidden);
+    };
+
+    const handleVisibilityChange = () => {
+      if (!isOhos) {
+        applyVisibility(document.hidden);
+      }
+    };
+
+    const handlePageHide = () => {
+      if (!isOhos) {
+        applyVisibility(true);
+      }
+    };
+
+    const handlePageShow = () => {
+      if (!isOhos && !document.hidden) {
+        applyVisibility(false);
+      }
+    };
 
     const init = async () => {
       const savedPass = localStorage.getItem(PASSPHRASE_STORAGE_KEY);
@@ -27,22 +88,22 @@ export function App() {
         ? await api.setMode(savedMode)
         : await api.getSnapshot();
       if (active) setSnapshot(snap);
+      applyVisibility(isOhos ? false : document.hidden);
     };
 
     init().catch(console.error);
 
-    const timer = window.setInterval(() => {
-      api
-        .getSnapshot()
-        .then((snap) => {
-          if (active) setSnapshot(snap);
-        })
-        .catch(() => {});
-    }, 800);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
 
     return () => {
       active = false;
-      window.clearInterval(timer);
+      stopPolling();
+      delete winWithNative.__INPUT_PROXY_NATIVE_VISIBILITY__;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
     };
   }, []);
 

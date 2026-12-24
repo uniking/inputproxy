@@ -4,6 +4,7 @@ mod discovery;
 mod engine;
 mod protocol;
 mod router;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod server;
 
 use client::ProxyClient;
@@ -15,14 +16,16 @@ use protocol::{
     DEFAULT_HTTP_PORT, PROTOCOL_VERSION,
 };
 use router::select_target;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use server::spawn_http_server;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::time::Duration;
 use tauri::State;
-use tokio::sync::{Notify, RwLock as AsyncRwLock};
+use tokio::sync::{watch, Notify, RwLock as AsyncRwLock};
 use uuid::Uuid;
 
 pub struct AppState {
@@ -41,6 +44,8 @@ pub struct AppState {
     pub engine: Arc<Box<dyn PlatformEngine>>,
     pub client: ProxyClient,
     pub broadcast_notify: Arc<Notify>,
+    pub mode_notify: Arc<Notify>,
+    pub suspend_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -56,6 +61,8 @@ impl AppState {
             .and_then(|s| s.into_string().ok())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("{}-device", std::env::consts::OS));
+
+        let (suspend_tx, _) = watch::channel(false);
 
         Self {
             device_id: Uuid::new_v4().to_string(),
@@ -80,6 +87,8 @@ impl AppState {
             engine: Arc::new(create_platform_engine()),
             client: ProxyClient::new(),
             broadcast_notify: Arc::new(Notify::new()),
+            mode_notify: Arc::new(Notify::new()),
+            suspend_tx,
         }
     }
 
@@ -145,65 +154,84 @@ impl AppState {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn spawn_focus_monitor(state: Arc<AppState>) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(450));
         let mut not_ready_streak: u8 = 0;
 
         loop {
-            interval.tick().await;
-
-            let mode = *state.mode.read().unwrap();
-            if mode != AppMode::Receiver {
+            // Park with zero timer ticks whenever not in Receiver mode.
+            if *state.mode.read().unwrap() != AppMode::Receiver {
                 not_ready_streak = 0;
+                state.mode_notify.notified().await;
                 continue;
             }
 
-            let engine = Arc::clone(&state.engine);
-            let obs = match tokio::task::spawn_blocking(move || engine.detect_focus()).await {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+            let mut interval = tokio::time::interval(Duration::from_millis(450));
 
-            let changed = {
-                let mut guard = state.local_focus.write().unwrap();
-                let same_app = !obs.active_app.is_empty() && obs.active_app == guard.active_app;
-                let is_transient_uia_miss = obs.detector_note == "uia_no_focus"
-                    || obs.detector_note == "uia_init_failed";
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = state.mode_notify.notified() => {
+                        if *state.mode.read().unwrap() != AppMode::Receiver {
+                            not_ready_streak = 0;
+                            break;
+                        }
+                        continue;
+                    }
+                }
 
-                let effective_ready = if obs.input_ready {
+                if *state.mode.read().unwrap() != AppMode::Receiver {
                     not_ready_streak = 0;
-                    true
-                } else if guard.input_ready && same_app && is_transient_uia_miss {
-                    // Ignore transient UIA query misses while still in the same app
-                    true
-                } else if guard.input_ready {
-                    not_ready_streak = not_ready_streak.saturating_add(1);
-                    // Asymmetric hysteresis: require 3 consecutive non-editable polls (~1.35s)
-                    // before downgrading input_ready from true to false
-                    not_ready_streak < 3
-                } else {
-                    not_ready_streak = 0;
-                    false
+                    break;
+                }
+
+                let engine = Arc::clone(&state.engine);
+                let obs = match tokio::task::spawn_blocking(move || engine.detect_focus()).await {
+                    Ok(v) => v,
+                    Err(_) => continue,
                 };
 
-                let prev_ready = guard.input_ready;
-                let prev_app = guard.active_app.clone();
+                let changed = {
+                    let mut guard = state.local_focus.write().unwrap();
+                    let same_app = !obs.active_app.is_empty() && obs.active_app == guard.active_app;
+                    let is_transient_uia_miss = obs.detector_note == "uia_no_focus"
+                        || obs.detector_note == "uia_init_failed";
 
-                guard.input_ready = effective_ready;
-                // Avoid flickering active_app during transient 1-2 poll drops
-                if obs.input_ready || !effective_ready {
-                    guard.active_app = obs.active_app;
-                    guard.window_title = obs.window_title;
+                    let effective_ready = if obs.input_ready {
+                        not_ready_streak = 0;
+                        true
+                    } else if guard.input_ready && same_app && is_transient_uia_miss {
+                        // Ignore transient UIA query misses while still in the same app
+                        true
+                    } else if guard.input_ready {
+                        not_ready_streak = not_ready_streak.saturating_add(1);
+                        // Asymmetric hysteresis: require 3 consecutive non-editable polls (~1.35s)
+                        // before downgrading input_ready from true to false
+                        not_ready_streak < 3
+                    } else {
+                        not_ready_streak = 0;
+                        false
+                    };
+
+                    let prev_ready = guard.input_ready;
+                    let prev_app = guard.active_app.clone();
+
+                    guard.input_ready = effective_ready;
+                    // Avoid flickering active_app during transient 1-2 poll drops
+                    if obs.input_ready || !effective_ready {
+                        guard.active_app = obs.active_app;
+                        guard.window_title = obs.window_title;
+                    }
+                    guard.last_active_ms = obs.last_active_ms;
+                    guard.detector_note = obs.detector_note;
+
+                    prev_ready != guard.input_ready || prev_app != guard.active_app
+                };
+
+                if changed {
+                    state.broadcast_notify.notify_one();
                 }
-                guard.last_active_ms = obs.last_active_ms;
-                guard.detector_note = obs.detector_note;
-
-                prev_ready != guard.input_ready || prev_app != guard.active_app
-            };
-
-            if changed {
-                state.broadcast_notify.notify_one();
             }
         }
     });
@@ -215,8 +243,27 @@ async fn get_snapshot(state: State<'_, Arc<AppState>>) -> Result<AppSnapshot, St
 }
 
 #[tauri::command]
+async fn set_background_suspended(
+    suspended: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    // Desktop Receiver mode must stay active in the system tray even when hidden.
+    let effective = if cfg!(any(target_os = "android", target_os = "ios")) {
+        suspended
+    } else {
+        suspended && (*state.mode.read().unwrap() == AppMode::Sender)
+    };
+    let _ = state.suspend_tx.send(effective);
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_mode(mode: AppMode, state: State<'_, Arc<AppState>>) -> Result<AppSnapshot, String> {
     *state.mode.write().unwrap() = mode;
+    if mode == AppMode::Receiver {
+        let _ = state.suspend_tx.send(false);
+    }
+    state.mode_notify.notify_one();
     state.broadcast_notify.notify_one();
     Ok(state.snapshot().await)
 }
@@ -484,14 +531,18 @@ pub fn run() {
 
             let state_for_bg = Arc::clone(&app_state);
             tauri::async_runtime::spawn(async move {
-                spawn_http_server(Arc::clone(&state_for_bg));
-                spawn_focus_monitor(Arc::clone(&state_for_bg));
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    spawn_http_server(Arc::clone(&state_for_bg));
+                    spawn_focus_monitor(Arc::clone(&state_for_bg));
+                }
 
                 let state_for_packet = Arc::clone(&state_for_bg);
                 spawn_discovery_tasks(
                     state_for_bg.device_id.clone(),
                     Arc::clone(&state_for_bg.peers),
                     Arc::clone(&state_for_bg.broadcast_notify),
+                    state_for_bg.suspend_tx.subscribe(),
                     move || state_for_packet.build_discovery_packet_sync(),
                 );
             });
@@ -500,6 +551,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            set_background_suspended,
             set_mode,
             set_device_name,
             set_passphrase,
