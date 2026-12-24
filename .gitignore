@@ -1,0 +1,9 @@
+node_modules/
+dist/
+release/
+src-tauri/target/
+src-tauri/gen/
+design/extracted-exe-icon.png
+design/app-icon-orig.png
+.DS_Store
+Thumbs.db
