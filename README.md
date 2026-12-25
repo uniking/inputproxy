@@ -1,99 +1,101 @@
 # InputProxy
 
-> 跨平台局域网输入法内容中转工具 —— 让手机上的语音输入法，成为局域网内任意无麦克风电脑的“无线输入法”。
+English | **[简体中文](./README.zh-CN.md)**
 
-## 直接下载（免编译）
+> A cross-platform LAN input method content proxy — turn your phone's voice input method into a wireless keyboard for any microphone-less PC on your local network.
 
-请前往右侧 **[Releases](https://github.com/uniking/inputproxy/releases/latest)** 页面下载最新预编译安装包：
+## Download (Pre-built Binaries)
 
-- **Windows 电脑端（x64 绿色单文件）**：`InputProxy-windows-x64.exe`
-- **Android 手机端（arm64 APK）**：`InputProxy-android-arm64.apk`
+Get the latest pre-built packages from **[Releases](https://github.com/uniking/inputproxy/releases/latest)**:
 
-> 首次在 Windows 上运行弹出防火墙提示时，请允许访问网络（用于 UDP `45678` 局域网发现与 TCP `45679` 文本投递）。家用默认免密直连；公司多人共网时可在双方设置相同的「分组口令」实现双向隔离。
+- **Windows Desktop (x64 portable single-file)**: `InputProxy-windows-x64.exe`
+- **Android Mobile (arm64 APK)**: `InputProxy-android-arm64.apk`
 
-## 背景与痛点
+> When Windows Firewall prompts on first launch, please allow network access (used for UDP `45678` LAN discovery and TCP `45679` text delivery). Home LANs work out of the box with no passphrase; in shared offices, set the same **Group Passphrase** on both devices to isolate your traffic.
 
-随着豆包等语音输入法越来越好用，以及日常与 AI 交互时文字输入量越来越大，纯键盘打字已经显得非常低效。但在以下常见场景中，我们往往无法直接在电脑上使用语音输入：
+## Background & Pain Points
 
-- 局域网内的远程控制电脑 / 办公机没有麦克风；
-- 多台电脑之间频繁切换操作，不想反复配对或手动连接；
-- 希望在手机上直接用习惯的语音输入法说完即发，文字自动上屏到当前正在操作的那台电脑的光标处。
+As mobile voice input methods (such as Doubao / system ASR) get faster and daily AI prompting requires more text, typing on a physical keyboard alone can feel slow. However, in many everyday scenarios you cannot use voice input directly on your PC:
 
-**InputProxy** 正是为解决这一场景而设计的轻量级跨平台输入中转工具。
+- Remote-controlled PCs or office desktops lack microphones;
+- Switching between multiple PCs makes manual pairing or reconnecting tedious;
+- You want to dictate on your phone with your favorite voice input method, tap Send, and have the text appear right at the cursor on whichever PC you are currently using.
 
----
-
-## 核心特性
-
-### 1. 一端两用：双模式切换
-同一套跨平台应用，启动时（或运行中）可自由选择两种模式：
-
-- **输入法模式（接收端 / 桌面端，优先 Windows）**
-  - 常驻系统托盘，作为“虚拟输入代理”运行，本身不抢占输入，而是监听来自局域网的输入内容。
-  - 收到文本后自动注入到当前光标所在的输入框中。
-- **输入模式（发送端 / 手机端）**
-  - 提供简洁、打开即用的输入界面。
-  - 配合手机端豆包等语音输入法将语音转为文字后，点击发送即可自动输入到目标电脑。
-
-### 2. 局域网自动发现（零配置）
-- 基于局域网 **UDP 广播 + 周期心跳**，自动发现同网段内所有运行「输入法模式」的设备。
-- 无需手动填写 IP 或端口，开机/打开即连。
-
-### 3. 基于“输入状态”的全自动路由
-当局域网中存在多台电脑时，如何避免每次手动选设备？
-
-- 每台接收端电脑实时上报自身状态：
-  - 是否处于**可输入状态**（当前焦点是否在可编辑控件内）；
-  - 当前活动窗口标题 / 应用名；
-  - **最近活跃时间戳**（最近一次键鼠操作或窗口切换时间）。
-- 发送端自动将文本路由至**当前处于输入状态且最近活跃的那台电脑**，并在界面顶部直观展示当前自动锁定的目标（例如：`当前目标：办公主机 · Chrome`）。
-- 同时提供**手动点击锁定 / 电脑端快捷键强制激活**作为兜底，兼顾全自动体验与特殊场景可控性。
+**InputProxy** is a lightweight, cross-platform input relay designed to solve exactly this.
 
 ---
 
-## 技术方案与兼容性说明
+## Core Features
 
-### 技术栈：Tauri v2（Rust + Web UI）
-- **跨平台**：一套代码同时面向 Windows / macOS / Linux 与 Android / iOS。
-- **轻量化**：Rust 后端负责系统底层交互与网络通信，常驻内存低、启动快、无重型运行时依赖。
-- **分层解耦**：
-  - **发现与传输层**：UDP 局域网广播发现 + 心跳 + WebSocket / HTTP 文本投递。
-  - **路由策略层**：将“状态采集”与“目标选择策略”分离，支持自动路由与手动覆盖。
-  - **平台输入引擎层**：抽象统一的 `FocusDetector` 与 `TextInjector` 接口，首期实现 Windows 引擎，后续可扩展 macOS / Linux。
+### 1. Single App, Dual Modes
+The same cross-platform app lets you switch between two modes on startup (or anytime from the top bar):
 
-### Windows 端实现方案（后台常驻代理，方案 A）
-相较于编写系统级 TSF（Text Services Framework）COM 输入法，采用**轻量级后台常驻代理**开发维护成本更低、免签名、且不与现有系统输入法冲突：
+- **IME Mode (Receiver / Desktop, Windows first)**
+  - Runs in the system tray as a virtual input proxy without hijacking your normal input method.
+  - Automatically injects incoming LAN text into the currently focused editable field.
+- **Input Mode (Sender / Mobile)**
+  - Clean, ready-to-use input UI with the **Send bar positioned above the textarea** so you never have to dismiss the mobile keyboard.
+  - Dictate with your mobile voice input method, tap Send, and deliver straight to the target PC.
 
-1. **智能混合文本上屏策略（覆盖 95%+ 日常与 AI 交互场景）**
-   - **短文本**：直接通过 Windows `SendInput` (`KEYEVENTF_UNICODE`) 注入，不触碰剪贴板。
-   - **长文本 / 含换行文本**：采用「备份剪贴板 → 写入文本 → 发送 `Ctrl+V` → 还原剪贴板」流程，上屏瞬间完成，并避免换行符在微信 / AI 对话框中被误判为直接发送。
-   - **良好支持**：Chrome / Edge（各类 AI 网页）、VS Code / Cursor / IDE、微信 / 钉钉 / 飞书、Office、Windows Terminal 等。
-   - **已知边界**：
-     - 若目标窗口以**管理员权限**运行（UIPI 隔离），InputProxy 也需以管理员权限运行方可注入；
-     - 极少数反作弊游戏或特殊自绘远控窗口可能会屏蔽合成输入。
+### 2. Zero-Config LAN Auto-Discovery
+- Uses **UDP broadcast + periodic heartbeats** (with per-interface directed subnet broadcast for multi-NIC hosts) to automatically find all receivers on the same LAN.
+- No manual IP or port setup required.
 
-2. **多信号融合的“输入状态”探测**
-   - 使用 **Windows UI Automation (UIA)** 检测当前焦点元素是否为可编辑控件（`Edit` / `Document` / 可写 `ValuePattern` / `TextPattern`），并辅以 Win32 Caret 检测。
-   - 结合**最后键鼠活动与窗口激活时间（LRU）**消除多台电脑同时停留在输入框时的歧义。
-   - 遇到不暴露 UIA 树的特殊窗口时，可通过全局快捷键手动声明“当前可输入”。
+### 3. Smart Auto-Routing by Input Focus
+When multiple PCs are online on your LAN, you don't need to pick a target every time:
+
+- Each receiver reports:
+  - Whether it is **input-ready** (focus is inside an editable control);
+  - Active window title / app name;
+  - **Last activity timestamp** (most recent keyboard/mouse input or window switch).
+- The sender automatically routes text to the **most recently active input-ready PC** and shows the active target at the top (e.g. `Office-PC · Chrome`).
+- **Manual lock** and **Force Active** overrides are always available as fallbacks.
 
 ---
 
-## 计划架构概览
+## Technical Overview
+
+### Stack: Tauri v2 (Rust + React + TypeScript)
+- **Cross-platform**: One codebase targeting Windows / macOS / Linux and Android / iOS.
+- **Lightweight**: Rust backend handles OS integration and networking with low memory usage and fast startup.
+- **Layered & Decoupled**:
+  - **Discovery & Transport**: UDP LAN discovery + HTTP text delivery.
+  - **Router Policy**: Pure policy separated from I/O, supporting auto-routing and manual overrides.
+  - **Platform Engine**: Unified `PlatformEngine` trait (`detect_focus` + `inject_text`), currently implemented on Windows and extensible to macOS / Linux.
+
+### Windows Receiver Design (Background Proxy)
+Instead of writing a heavy system-level TSF COM IME, InputProxy runs as a lightweight background proxy with zero driver signing and no conflicts with existing IMEs:
+
+1. **Hybrid Text Injection**
+   - **Short text**: Injected via Windows `SendInput` (`KEYEVENTF_UNICODE`) without touching the clipboard.
+   - **Long / multiline text**: Backs up clipboard → writes text → sends `Ctrl+V` → restores clipboard, avoiding accidental message submission on Enter in chat/AI apps.
+   - **Great support**: Chrome / Edge (AI web apps), VS Code / Cursor / IDEs, WeChat / DingTalk / Feishu, Office, Windows Terminal, etc.
+   - **Known limitations**:
+     - If the target window runs as **Administrator** (UIPI), InputProxy must also run elevated to inject into it.
+     - Some anti-cheat games or custom remote-control windows may block synthetic input.
+
+2. **Multi-Signal Focus Detection**
+   - Uses **Windows UI Automation (UIA)** to inspect whether the focused element is editable (`Edit` / `Document` / writable `ValuePattern` / `TextPattern`), supplemented by Win32 Caret detection.
+   - Combines **last user input timestamp (LRU)** to disambiguate multiple idle editable PCs.
+   - Includes a **Force Active** toggle for special windows that do not expose a UIA tree.
+
+---
+
+## Architecture Overview
 
 ```text
 +---------------------------------------------------------------+
 |                    Tauri v2 Cross-Platform App                |
 |  +-------------------------+   +---------------------------+  |
-|  |   输入模式 (Sender UI)   |   |  输入法模式 (Receiver UI)  |  |
-|  |  - 语音输入文本区        |   |  - 托盘常驻 & 状态指示     |  |
-|  |  - 自动路由目标提示      |   |  - 接收日志 / 快捷键开关   |  |
-|  |  - 设备列表 / 手动锁定   |   |  - 注入策略设置            |  |
+|  |   Input Mode (Sender)   |   |   IME Mode (Receiver)     |  |
+|  |  - Voice textarea       |   |  - Tray & focus status    |  |
+|  |  - Auto-route banner    |   |  - Received log / toggle  |  |
+|  |  - Peer list & lock     |   |  - Injection settings     |  |
 |  +------------+------------+   +-------------+-------------+  |
 |               |                              |                |
 |  +------------v------------------------------v-------------+  |
 |  |                 Rust Core (Shared Logic)                |  |
-|  |  [LAN Discovery (UDP)]  [Router Policy]  [WS/HTTP API]  |  |
+|  |  [LAN Discovery (UDP)]  [Router Policy]  [HTTP API]     |  |
 |  +-------------------------------------------+-------------+  |
 |                                              |                |
 |                                 +------------v-------------+  |
@@ -106,41 +108,41 @@
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 本地开发与运行（Windows 桌面端）
+### Local Development (Windows Desktop)
 ```powershell
 npm install
 npm run tauri dev
 ```
 
-### 打包 Windows 安装包
+### Build Windows Package
 ```powershell
 npm run tauri build
 ```
 
-### 打包 Android APK（需配置 `ANDROID_HOME` 与 `NDK_HOME`）
+### Build Android APK (requires `ANDROID_HOME` and `NDK_HOME`)
 ```powershell
 npx tauri android init
 npx tauri android build --apk
 ```
 
-> 首次在 Windows 上运行时，请在防火墙弹窗中允许 `InputProxy` 访问**专用网络**（用于 UDP `45678` 局域网发现与 TCP `45679` 文本投递）。
+> On first run on Windows, allow `InputProxy` on **Private networks** in the firewall prompt (UDP `45678` for discovery, TCP `45679` for text delivery).
 
 ---
 
-## 项目规划与进度
+## Roadmap & Progress
 
-详细的分阶段 TODO 与任务计划请参见 [TODO.md](./TODO.md)。
+See [TODO.md](./TODO.md) for the detailed phased task list.
 
-- **Phase 0**：项目初始化与协议定稿（Tauri v2 脚手架、设备发现与消息协议）
-- **Phase 1**：Windows 接收端核心闭环（UIA 输入状态探测 + 混合文本上屏 + 托盘常驻）
-- **Phase 2**：局域网自动发现与多机自动路由（UDP 广播/心跳 + 路由评分策略 + 发送端闭环）
-- **Phase 3**：移动端打包与体验打磨（Android APK 适配、一键发送、断线重连与兜底快捷键）
-- **Phase 4**：安全增强与多平台扩展（局域网分组口令已支持；后续按需扩展 macOS/Linux 引擎）
+- **Phase 0**: Project scaffolding and protocol design (Tauri v2, discovery & message protocol)
+- **Phase 1**: Windows receiver core loop (UIA focus detection + hybrid text injection + system tray)
+- **Phase 2**: LAN auto-discovery and multi-PC auto-routing (UDP broadcast/heartbeat + router policy + sender loop)
+- **Phase 3**: Mobile packaging and polish (Android APK, one-tap send, reconnect & force-active)
+- **Phase 4**: Security & cross-platform expansion (group passphrase supported; macOS/Linux engines planned)
 
 ---
 
-## 开源协议
+## License
 
-本项目基于 [MIT License](./LICENSE) 开源，任何人均可自由使用、修改、分发及用于商业用途。
+Released under the [MIT License](./LICENSE).

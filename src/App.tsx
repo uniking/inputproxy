@@ -3,12 +3,15 @@ import { api } from "./api";
 import { ModeSelector } from "./components/ModeSelector";
 import { ReceiverView } from "./components/ReceiverView";
 import { SenderView } from "./components/SenderView";
+import { detectLocale, getMessages } from "./i18n";
 import type { AppMode, AppSnapshot } from "./types";
 
 const MODE_STORAGE_KEY = "input_proxy_mode";
 const PASSPHRASE_STORAGE_KEY = "input_proxy_passphrase";
 
 export function App() {
+  const [locale] = useState(() => detectLocale());
+  const t = getMessages(locale);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [modeChosen, setModeChosen] = useState<boolean>(() => {
     return localStorage.getItem(MODE_STORAGE_KEY) !== null;
@@ -117,7 +120,7 @@ export function App() {
   if (!snapshot) {
     return (
       <div className="app-shell" style={{ justifyContent: "center", alignItems: "center" }}>
-        <div className="target-meta">正在启动 InputProxy...</div>
+        <div className="target-meta">{t.appStarting}</div>
       </div>
     );
   }
@@ -140,24 +143,24 @@ export function App() {
               className={snapshot.mode === "sender" ? "active" : ""}
               onClick={() => handleSelectMode("sender")}
             >
-              输入模式
+              {t.modeSender}
             </button>
             <button
               className={snapshot.mode === "receiver" ? "active" : ""}
               onClick={() => handleSelectMode("receiver")}
             >
-              输入法模式
+              {t.modeReceiver}
             </button>
           </div>
         )}
       </header>
 
       {!modeChosen ? (
-        <ModeSelector onSelect={handleSelectMode} />
+        <ModeSelector t={t} onSelect={handleSelectMode} />
       ) : snapshot.mode === "sender" ? (
-        <SenderView snapshot={snapshot} onSnapshotChange={setSnapshot} />
+        <SenderView t={t} snapshot={snapshot} onSnapshotChange={setSnapshot} />
       ) : (
-        <ReceiverView snapshot={snapshot} onSnapshotChange={setSnapshot} />
+        <ReceiverView t={t} snapshot={snapshot} onSnapshotChange={setSnapshot} />
       )}
     </div>
   );

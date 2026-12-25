@@ -1,13 +1,16 @@
 import { useState } from "react";
 import { api } from "../api";
+import type { Messages } from "../i18n";
 import type { AppSnapshot, InjectionStrategy } from "../types";
 
 interface ReceiverViewProps {
+  t: Messages;
   snapshot: AppSnapshot;
   onSnapshotChange: (snap: AppSnapshot) => void;
 }
 
 export function ReceiverView({
+  t,
   snapshot,
   onSnapshotChange,
 }: ReceiverViewProps) {
@@ -47,7 +50,7 @@ export function ReceiverView({
     <>
       <div className="card">
         <div className="section-header">
-          <span className="section-title">本机输入法代理状态</span>
+          <span className="section-title">{t.receiverStatusTitle}</span>
           <span
             className={`badge ${
               focus.force_active
@@ -58,10 +61,10 @@ export function ReceiverView({
             }`}
           >
             {focus.force_active
-              ? "强制激活中"
+              ? t.receiverForceActiveBadge
               : effectiveReady
-                ? "检测到输入焦点"
-                : "空闲 / 等待焦点"}
+                ? t.receiverFocusBadge
+                : t.receiverIdleBadge}
           </span>
         </div>
 
@@ -69,13 +72,13 @@ export function ReceiverView({
           <span className={`dot ${effectiveReady ? "green" : "gray"}`} />
           <div style={{ minWidth: 0 }}>
             <div className="target-title">
-              {focus.active_app || "未检测到前台应用"}
+              {focus.active_app || t.noForegroundApp}
             </div>
             <div className="target-meta">
-              {focus.window_title || "切换到任意可输入窗口后将自动广播「可输入」状态"}
+              {focus.window_title || t.noWindowTitle}
             </div>
             <div className="target-meta" style={{ marginTop: 2 }}>
-              探测信号：{focus.detector_note} · 监听端口：{snapshot.http_port}
+              {t.detectorInfo(focus.detector_note, snapshot.http_port)}
             </div>
           </div>
         </div>
@@ -87,17 +90,15 @@ export function ReceiverView({
             onSnapshotChange(await api.setForceActive(!focus.force_active))
           }
         >
-          {focus.force_active
-            ? "已开启「强制输入状态」（点击取消）"
-            : "强制声明为输入状态（适用于特殊远控/自绘窗口）"}
+          {focus.force_active ? t.forceActiveOn : t.forceActiveOff}
         </button>
       </div>
 
       <div className="card">
-        <div className="section-title">接收端设置</div>
+        <div className="section-title">{t.receiverSettingsTitle}</div>
 
         <div className="setting-row">
-          <span style={{ fontSize: 13 }}>设备名称</span>
+          <span style={{ fontSize: 13 }}>{t.deviceName}</span>
           <div style={{ display: "flex", gap: 6, flex: 1, maxWidth: 280 }}>
             <input
               className="input-text"
@@ -112,21 +113,23 @@ export function ReceiverView({
               disabled={savingName || nameDraft.trim() === snapshot.device_name}
               onClick={handleSaveName}
             >
-              保存
+              {t.save}
             </button>
           </div>
         </div>
 
         <div className="setting-row">
           <span style={{ fontSize: 13 }}>
-            分组口令
-            {snapshot.passphrase ? " (已隔离)" : " (免密)"}
+            {t.groupPassphrase}
+            {snapshot.passphrase
+              ? t.passphraseIsolatedSuffix
+              : t.passphraseOpenSuffix}
           </span>
           <div style={{ display: "flex", gap: 6, flex: 1, maxWidth: 280 }}>
             <input
               className="input-text"
               type="password"
-              placeholder="留空=家庭免密；公司请设个人口令"
+              placeholder={t.passphrasePlaceholderReceiver}
               value={passDraft}
               onChange={(e) => setPassDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -138,7 +141,7 @@ export function ReceiverView({
               disabled={savingPass || passDraft.trim() === snapshot.passphrase}
               onClick={() => handleSavePassphrase()}
             >
-              应用
+              {t.apply}
             </button>
             {snapshot.passphrase && (
               <button
@@ -146,14 +149,14 @@ export function ReceiverView({
                 disabled={savingPass}
                 onClick={() => handleSavePassphrase("")}
               >
-                清空
+                {t.clear}
               </button>
             )}
           </div>
         </div>
 
         <div className="setting-row">
-          <span style={{ fontSize: 13 }}>文本上屏策略</span>
+          <span style={{ fontSize: 13 }}>{t.injectionStrategy}</span>
           <select
             className="select-input"
             value={snapshot.injection_strategy}
@@ -165,9 +168,9 @@ export function ReceiverView({
               )
             }
           >
-            <option value="auto">自动混合（短文本直输 / 长文本粘贴）</option>
-            <option value="send_input">仅 SendInput（不触碰剪贴板）</option>
-            <option value="clipboard">仅剪贴板粘贴（Ctrl+V + 自动还原）</option>
+            <option value="auto">{t.strategyAuto}</option>
+            <option value="send_input">{t.strategySendInput}</option>
+            <option value="clipboard">{t.strategyClipboard}</option>
           </select>
         </div>
       </div>
@@ -175,7 +178,7 @@ export function ReceiverView({
       <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column" }}>
         <div className="section-header">
           <span className="section-title">
-            接收记录 ({snapshot.received_logs.length})
+            {t.receivedLogsTitle(snapshot.received_logs.length)}
           </span>
           {snapshot.received_logs.length > 0 && (
             <button
@@ -184,15 +187,13 @@ export function ReceiverView({
                 onSnapshotChange(await api.clearReceivedLogs())
               }
             >
-              清空
+              {t.clear}
             </button>
           )}
         </div>
 
         {snapshot.received_logs.length === 0 ? (
-          <div className="target-meta">
-            尚未收到任何输入内容。请在同一局域网内的手机端打开 InputProxy「输入模式」并发送文字。
-          </div>
+          <div className="target-meta">{t.noReceivedLogs}</div>
         ) : (
           <div className="history-list" style={{ maxHeight: "none", flex: 1 }}>
             {snapshot.received_logs.map((entry) => (
@@ -200,18 +201,18 @@ export function ReceiverView({
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="history-text">{entry.text}</div>
                   <div className="history-meta">
-                    来自 {entry.sender_name} ·{" "}
+                    {t.fromSender(entry.sender_name)} ·{" "}
                     {new Date(entry.received_at_ms).toLocaleTimeString()} ·{" "}
                     {entry.ok
-                      ? `成功 (${entry.method_used})`
-                      : `失败: ${entry.error_message}`}
+                      ? t.statusOk(entry.method_used)
+                      : t.statusFailed(entry.error_message ?? "")}
                   </div>
                 </div>
                 <button
                   className="btn btn-sm"
                   onClick={() => navigator.clipboard?.writeText(entry.text)}
                 >
-                  复制
+                  {t.copy}
                 </button>
               </div>
             ))}
