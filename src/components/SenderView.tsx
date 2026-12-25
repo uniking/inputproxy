@@ -39,6 +39,7 @@ export function SenderView({ snapshot, onSnapshotChange }: SenderViewProps) {
   });
   const [sending, setSending] = useState(false);
   const [showPeers, setShowPeers] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [manualIp, setManualIp] = useState("");
   const [passDraft, setPassDraft] = useState(snapshot.passphrase);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(
@@ -322,32 +323,57 @@ export function SenderView({ snapshot, onSnapshotChange }: SenderViewProps) {
       </div>
 
       {history.length > 0 && (
-        <div className="card">
-          <div className="section-header">
-            <span className="section-title">最近发送</span>
-            <button className="btn btn-sm" onClick={() => setHistory([])}>
-              清空记录
-            </button>
-          </div>
-          <div className="history-list">
-            {history.map((item) => (
-              <div key={item.id} className="history-item">
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="history-text">{item.text}</div>
-                  <div className="history-meta">
-                    {item.time} → {item.targetName} ({item.method})
-                  </div>
-                </div>
+        <div className={`card history-card ${showHistory ? "" : "collapsed"}`}>
+          <div
+            className="section-header history-header"
+            onClick={() => setShowHistory((v) => !v)}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setShowHistory((v) => !v);
+              }
+            }}
+          >
+            <span className="section-title">最近发送 ({history.length})</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              {showHistory && (
                 <button
                   className="btn btn-sm"
-                  onClick={() => handleSend(item.text)}
-                  disabled={sending || !target}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHistory([]);
+                    setShowHistory(false);
+                  }}
                 >
-                  重发
+                  清空记录
                 </button>
-              </div>
-            ))}
+              )}
+              <span className="badge">{showHistory ? "收起" : "展开"}</span>
+            </div>
           </div>
+          {showHistory && (
+            <div className="history-list">
+              {history.map((item) => (
+                <div key={item.id} className="history-item">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="history-text">{item.text}</div>
+                    <div className="history-meta">
+                      {item.time} → {item.targetName} ({item.method})
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleSend(item.text)}
+                    disabled={sending || !target}
+                  >
+                    重发
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </>

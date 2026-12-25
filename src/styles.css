@@ -370,6 +370,19 @@ body,
   color: #fca5a5;
 }
 
+.history-card.collapsed {
+  padding: 10px 14px;
+}
+
+.history-header {
+  cursor: pointer;
+  user-select: none;
+}
+
+.history-card.collapsed .history-header {
+  margin-bottom: 0;
+}
+
 .history-list {
   display: flex;
   flex-direction: column;
