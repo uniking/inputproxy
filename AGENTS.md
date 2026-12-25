@@ -107,5 +107,12 @@ Implement the `PlatformEngine` trait (`detect_focus` + `inject_text`) and wire i
 - **Rust backend check**: `cargo check --manifest-path src-tauri/Cargo.toml`
 - **Desktop dev mode**: `npm run tauri dev`
 - **Windows standalone EXE**: `npx tauri build --no-bundle`
-- **Android APK (`aarch64`)**: `npx tauri android build --apk --debug --target aarch64` (requires `ANDROID_HOME`, `NDK_HOME`, JDK 17+)
+- **Android Release APK (`aarch64`)**: `npx tauri android build --apk --target aarch64` (requires `ANDROID_HOME`, `NDK_HOME`, JDK 17+; output is unsigned and MUST be signed before release)
+- **HarmonyOS Release HAP**: `.\ohos\build-ohos.ps1 -BuildMode release`
 - **Regenerate all platform icons**: `npx tauri icon design/app-icon.png`
+
+### Release Packaging Rules (Mandatory)
+- **Always publish signed Release packages**: When building and publishing a new GitHub Release, every mobile/installable artifact MUST be a **signed Release build** (never upload unsigned APKs/HAPs or debug builds as release assets).
+- **Android APK**: Build in Release mode (`npx tauri android build --apk --target aarch64`), sign the resulting `app-universal-release-unsigned.apk` with `apksigner` into `release/InputProxy-android-arm64.apk` (passing keystore passwords via environment variables, never plaintext CLI args), and verify with `apksigner verify --print-certs` before uploading.
+- **HarmonyOS HAP**: Build with `.\ohos\build-ohos.ps1 -BuildMode release` and publish the signed `entry-default-signed.hap` as `release/InputProxy-harmonyos-signed.hap`.
+- **Windows EXE**: Build with `npx tauri build --no-bundle` and publish `src-tauri/target/release/input-proxy.exe` as `release/InputProxy-windows-x64.exe`.

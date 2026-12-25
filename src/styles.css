@@ -36,8 +36,9 @@ body,
   height: 100%;
   max-width: 720px;
   margin: 0 auto;
-  padding: 14px;
-  gap: 12px;
+  padding: 12px 14px;
+  gap: 10px;
+  overflow-y: auto;
 }
 
 .topbar {
@@ -45,6 +46,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .brand {
@@ -269,17 +271,22 @@ body,
 }
 
 .composer-card {
-  flex: 1;
+  flex: 0 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  min-height: 220px;
 }
 
 .composer-textarea {
-  flex: 1;
+  flex: 1 1 min(45vh, 360px);
+  flex: 1 1 min(45dvh, 360px);
   width: 100%;
+  min-height: 72px;
+  max-height: min(45vh, 360px);
+  max-height: min(45dvh, 360px);
   resize: none;
+  overflow-y: auto;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -300,6 +307,11 @@ body,
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--surface);
 }
 
 .checkbox-label {
