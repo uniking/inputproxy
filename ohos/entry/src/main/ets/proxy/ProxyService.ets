@@ -10,6 +10,7 @@ import {
   DEFAULT_HTTP_PORT,
   DISCOVERY_PORT,
   DiscoveryPacket,
+  effectiveDiscoveryPort,
   generateUuidV4,
   InjectionStrategy,
   InputRequest,
@@ -51,6 +52,7 @@ export class ProxyService {
   private osName: string = 'harmonyos';
   private mode: AppMode = 'sender';
   private httpPort: number = DEFAULT_HTTP_PORT;
+  private discoveryPort: number = DISCOVERY_PORT;
   private passphrase: string = '';
   private injectionStrategy: InjectionStrategy = 'auto';
   private forceActive: boolean = false;
@@ -257,6 +259,7 @@ export class ProxyService {
       os: this.osName,
       mode: this.mode,
       http_port: this.httpPort,
+      discovery_port: this.discoveryPort,
       group_hash: this.currentGroupHash(),
       input_ready: this.localFocus.input_ready || this.forceActive,
       force_active: this.forceActive,
@@ -277,37 +280,72 @@ export class ProxyService {
         return;
       }
 
+      const attachListeners = (sock: socket.UDPSocket): void => {
+        sock.on('message', (info: socket.SocketMessageInfo) => {
+          if (this.generation !== gen || !this.foreground) {
+            return;
+          }
+          this.handleUdpMessage(info);
+        });
+
+        sock.on('error', (err) => {
+          if (this.generation !== gen || !this.foreground) {
+            return;
+          }
+          hilog.warn(DOMAIN, TAG, 'UDP socket error (gen=%{public}d): %{public}s', gen, JSON.stringify(err));
+          this.scheduleRecovery('socket_error');
+        });
+
+        sock.on('close', () => {
+          if (this.generation !== gen || !this.foreground) {
+            return;
+          }
+          hilog.warn(DOMAIN, TAG, 'UDP socket closed unexpectedly (gen=%{public}d)', gen);
+          this.scheduleRecovery('socket_closed');
+        });
+      };
+
       udp = socket.constructUDPSocketInstance();
+      attachListeners(udp);
 
-      udp.on('message', (info: socket.SocketMessageInfo) => {
-        if (this.generation !== gen || !this.foreground) {
-          return;
-        }
-        this.handleUdpMessage(info);
-      });
-
-      udp.on('error', (err) => {
-        if (this.generation !== gen || !this.foreground) {
-          return;
-        }
-        hilog.warn(DOMAIN, TAG, 'UDP socket error (gen=%{public}d): %{public}s', gen, JSON.stringify(err));
-        this.scheduleRecovery('socket_error');
-      });
-
-      udp.on('close', () => {
-        if (this.generation !== gen || !this.foreground) {
-          return;
-        }
-        hilog.warn(DOMAIN, TAG, 'UDP socket closed unexpectedly (gen=%{public}d)', gen);
-        this.scheduleRecovery('socket_closed');
-      });
-
-      const bindAddr: socket.NetAddress = {
+      let boundPort: number = DISCOVERY_PORT;
+      const primaryAddr: socket.NetAddress = {
         address: '0.0.0.0',
         port: DISCOVERY_PORT,
         family: 1
       };
-      await udp.bind(bindAddr);
+      try {
+        await udp.bind(primaryAddr);
+      } catch (primaryErr) {
+        hilog.warn(
+          DOMAIN,
+          TAG,
+          'UDP discovery port %{public}d unavailable (%{public}s); falling back to ephemeral port',
+          DISCOVERY_PORT,
+          String(primaryErr)
+        );
+        try {
+          udp.off('message');
+          udp.off('error');
+          udp.off('close');
+          await udp.close();
+        } catch (_e) {
+          // ignore
+        }
+        if (this.generation !== gen || !this.foreground) {
+          return;
+        }
+        udp = socket.constructUDPSocketInstance();
+        attachListeners(udp);
+        const fallbackAddr: socket.NetAddress = {
+          address: '0.0.0.0',
+          port: 0,
+          family: 1
+        };
+        await udp.bind(fallbackAddr);
+        const localAddr = await udp.getLocalAddress();
+        boundPort = effectiveDiscoveryPort(localAddr.port);
+      }
 
       if (this.generation !== gen || !this.foreground) {
         try {
@@ -344,6 +382,7 @@ export class ProxyService {
       }
 
       this.udpSocket = udp;
+      this.discoveryPort = boundPort;
       this.consecutiveSendErrors = 0;
 
       // Rapid bursts (0ms, 200ms, 500ms) for instant discovery on launch & resume
@@ -366,7 +405,7 @@ export class ProxyService {
         this.pruneStalePeers();
       }, BROADCAST_INTERVAL_MS);
 
-      hilog.info(DOMAIN, TAG, 'UDP discovery bound on port %{public}d (gen=%{public}d)', DISCOVERY_PORT, gen);
+      hilog.info(DOMAIN, TAG, 'UDP discovery bound on port %{public}d (gen=%{public}d)', boundPort, gen);
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Failed to init UDP discovery (gen=%{public}d): %{public}s', gen, String(err));
       if (udp !== null) {
@@ -409,8 +448,12 @@ export class ProxyService {
 
       const remoteIp = info.remoteInfo.address;
       const now = nowMs();
-      const existed = this.peers.has(packet.device_id);
       const existing = this.peers.get(packet.device_id);
+      const peerDiscoveryPort = effectiveDiscoveryPort(packet.discovery_port);
+      const shouldReply =
+        existing === undefined ||
+        existing.ip !== remoteIp ||
+        effectiveDiscoveryPort(existing.discovery_port) !== peerDiscoveryPort;
 
       const peer: PeerDevice = {
         device_id: packet.device_id,
@@ -418,6 +461,7 @@ export class ProxyService {
         os: packet.os || 'unknown',
         ip: remoteIp,
         http_port: packet.http_port || DEFAULT_HTTP_PORT,
+        discovery_port: peerDiscoveryPort,
         mode: packet.mode === 'receiver' ? 'receiver' : 'sender',
         input_ready: Boolean(packet.input_ready),
         force_active: Boolean(packet.force_active),
@@ -430,9 +474,9 @@ export class ProxyService {
 
       this.peers.set(packet.device_id, peer);
 
-      // Instant unicast reply when hearing a new peer
-      if (!existed && remoteIp.length > 0) {
-        this.sendUdpJson(remoteIp, this.buildDiscoveryPacket());
+      // Instant unicast reply when hearing a new peer or a peer whose IP/port changed
+      if (shouldReply && remoteIp.length > 0) {
+        this.sendUdpJson(remoteIp, peerDiscoveryPort, this.buildDiscoveryPacket());
       }
     } catch (err) {
       hilog.debug(DOMAIN, TAG, 'Ignoring malformed UDP packet: %{public}s', String(err));
@@ -461,7 +505,7 @@ export class ProxyService {
     return null;
   }
 
-  private sendUdpJson(address: string, packet: DiscoveryPacket): void {
+  private sendUdpJson(address: string, port: number, packet: DiscoveryPacket): void {
     const activeSocket = this.udpSocket;
     if (activeSocket === null || !this.foreground) {
       return;
@@ -473,7 +517,7 @@ export class ProxyService {
         data: payload.buffer,
         address: {
           address: address,
-          port: DISCOVERY_PORT,
+          port: port,
           family: 1
         }
       };
@@ -513,19 +557,25 @@ export class ProxyService {
 
     const directed = this.getDirectedBroadcastIp();
     if (directed !== null) {
-      sentTargets.add(directed);
-      this.sendUdpJson(directed, packet);
+      const key = `${directed}:${DISCOVERY_PORT}`;
+      sentTargets.add(key);
+      this.sendUdpJson(directed, DISCOVERY_PORT, packet);
     }
 
-    if (!sentTargets.has('255.255.255.255')) {
-      sentTargets.add('255.255.255.255');
-      this.sendUdpJson('255.255.255.255', packet);
+    const limitedKey = `255.255.255.255:${DISCOVERY_PORT}`;
+    if (!sentTargets.has(limitedKey)) {
+      sentTargets.add(limitedKey);
+      this.sendUdpJson('255.255.255.255', DISCOVERY_PORT, packet);
     }
 
     this.peers.forEach((peer: PeerDevice) => {
-      if (peer.ip && !sentTargets.has(peer.ip)) {
-        sentTargets.add(peer.ip);
-        this.sendUdpJson(peer.ip, packet);
+      if (peer.ip) {
+        const peerPort = effectiveDiscoveryPort(peer.discovery_port);
+        const key = `${peer.ip}:${peerPort}`;
+        if (!sentTargets.has(key)) {
+          sentTargets.add(key);
+          this.sendUdpJson(peer.ip, peerPort, packet);
+        }
       }
     });
   }
@@ -716,6 +766,7 @@ export class ProxyService {
           os: packet.os,
           ip: cleanIp,
           http_port: packet.http_port || port,
+          discovery_port: effectiveDiscoveryPort(packet.discovery_port),
           mode: packet.mode === 'receiver' ? 'receiver' : 'sender',
           input_ready: Boolean(packet.input_ready),
           force_active: Boolean(packet.force_active),

@@ -15,6 +15,7 @@ export interface PeerDevice {
   os: string;
   ip: string;
   http_port: number;
+  discovery_port?: number;
   mode: AppMode;
   input_ready: boolean;
   force_active: boolean;

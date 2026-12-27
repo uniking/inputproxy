@@ -11,9 +11,9 @@ use client::ProxyClient;
 use discovery::{spawn_discovery_tasks, PeerMap};
 use engine::{create_platform_engine, PlatformEngine};
 use protocol::{
-    compute_group_hash, now_ms, AppMode, AppSnapshot, DiscoveryPacket, InjectionStrategy,
-    InputRequest, InputResponse, LocalFocusSnapshot, PeerDevice, ReceivedLogEntry,
-    DEFAULT_HTTP_PORT, PROTOCOL_VERSION,
+    compute_group_hash, effective_discovery_port, now_ms, AppMode, AppSnapshot, DiscoveryPacket,
+    InjectionStrategy, InputRequest, InputResponse, LocalFocusSnapshot, PeerDevice,
+    ReceivedLogEntry, DEFAULT_HTTP_PORT, DISCOVERY_PORT, PROTOCOL_VERSION,
 };
 use router::select_target;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -34,6 +34,7 @@ pub struct AppState {
     pub os: String,
     pub mode: RwLock<AppMode>,
     pub http_port: AtomicU16,
+    pub discovery_port: Arc<AtomicU16>,
     pub passphrase: RwLock<String>,
     pub injection_strategy: RwLock<InjectionStrategy>,
     pub force_active: AtomicBool,
@@ -70,6 +71,7 @@ impl AppState {
             os: std::env::consts::OS.to_string(),
             mode: RwLock::new(default_mode),
             http_port: AtomicU16::new(DEFAULT_HTTP_PORT),
+            discovery_port: Arc::new(AtomicU16::new(DISCOVERY_PORT)),
             passphrase: RwLock::new(String::new()),
             injection_strategy: RwLock::new(InjectionStrategy::Auto),
             force_active: AtomicBool::new(false),
@@ -107,6 +109,7 @@ impl AppState {
             os: self.os.clone(),
             mode: *self.mode.read().unwrap(),
             http_port: self.http_port.load(Ordering::Relaxed),
+            discovery_port: self.discovery_port.load(Ordering::Relaxed),
             group_hash: self.current_group_hash(),
             input_ready: focus.input_ready || force_active,
             force_active,
@@ -351,6 +354,7 @@ async fn add_manual_peer(
         os: packet.os,
         ip: clean_ip,
         http_port: packet.http_port,
+        discovery_port: effective_discovery_port(packet.discovery_port),
         mode: packet.mode,
         input_ready: packet.input_ready,
         force_active: packet.force_active,
@@ -541,6 +545,7 @@ pub fn run() {
                 spawn_discovery_tasks(
                     state_for_bg.device_id.clone(),
                     Arc::clone(&state_for_bg.peers),
+                    Arc::clone(&state_for_bg.discovery_port),
                     Arc::clone(&state_for_bg.broadcast_notify),
                     state_for_bg.suspend_tx.subscribe(),
                     move || state_for_packet.build_discovery_packet_sync(),

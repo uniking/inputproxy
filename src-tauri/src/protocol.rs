@@ -8,6 +8,18 @@ pub const DEFAULT_HTTP_PORT: u16 = 45679;
 pub const BROADCAST_INTERVAL_MS: u64 = 1200;
 pub const PEER_TIMEOUT_MS: u64 = 10000;
 
+pub fn default_discovery_port() -> u16 {
+    DISCOVERY_PORT
+}
+
+pub fn effective_discovery_port(port: u16) -> u16 {
+    if port == 0 {
+        DISCOVERY_PORT
+    } else {
+        port
+    }
+}
+
 /// Computes a deterministic group hash for LAN isolation.
 /// Empty passphrase returns "" (open home LAN mode).
 pub fn compute_group_hash(passphrase: &str) -> String {
@@ -54,6 +66,8 @@ pub struct DiscoveryPacket {
     pub mode: AppMode,
     pub http_port: u16,
     #[serde(default)]
+    pub discovery_port: u16,
+    #[serde(default)]
     pub group_hash: String,
     pub input_ready: bool,
     pub force_active: bool,
@@ -70,6 +84,8 @@ pub struct PeerDevice {
     pub os: String,
     pub ip: String,
     pub http_port: u16,
+    #[serde(default = "default_discovery_port")]
+    pub discovery_port: u16,
     pub mode: AppMode,
     pub input_ready: bool,
     pub force_active: bool,

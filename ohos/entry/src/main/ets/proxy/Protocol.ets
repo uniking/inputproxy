@@ -6,6 +6,10 @@ export const DEFAULT_HTTP_PORT: number = 45679;
 export const BROADCAST_INTERVAL_MS: number = 1200;
 export const PEER_TIMEOUT_MS: number = 10000;
 
+export function effectiveDiscoveryPort(port?: number): number {
+  return port !== undefined && port > 0 && port <= 65535 ? port : DISCOVERY_PORT;
+}
+
 export type AppMode = 'sender' | 'receiver';
 export type InjectionStrategy = 'auto' | 'send_input' | 'clipboard';
 export type RouteReason =
@@ -22,6 +26,7 @@ export interface DiscoveryPacket {
   os: string;
   mode: AppMode;
   http_port: number;
+  discovery_port?: number;
   group_hash?: string;
   input_ready: boolean;
   force_active: boolean;
@@ -37,6 +42,7 @@ export interface PeerDevice {
   os: string;
   ip: string;
   http_port: number;
+  discovery_port?: number;
   mode: AppMode;
   input_ready: boolean;
   force_active: boolean;

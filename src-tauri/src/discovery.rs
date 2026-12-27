@@ -1,10 +1,11 @@
 use crate::protocol::{
-    now_ms, DiscoveryPacket, PeerDevice, BROADCAST_INTERVAL_MS, DISCOVERY_PORT, PEER_TIMEOUT_MS,
-    PROTOCOL_VERSION,
+    effective_discovery_port, now_ms, DiscoveryPacket, PeerDevice, BROADCAST_INTERVAL_MS,
+    DISCOVERY_PORT, PEER_TIMEOUT_MS, PROTOCOL_VERSION,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -13,17 +14,34 @@ use tracing::{debug, info, warn};
 
 pub type PeerMap = Arc<RwLock<HashMap<String, PeerDevice>>>;
 
-pub fn create_discovery_socket() -> std::io::Result<UdpSocket> {
+fn bind_discovery_socket(port: u16) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
 
-    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT);
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
     socket.bind(&bind_addr.into())?;
 
     let std_socket: std::net::UdpSocket = socket.into();
     UdpSocket::from_std(std_socket)
+}
+
+/// Binds the default UDP discovery port (45678) when free; falls back to an OS-assigned
+/// ephemeral port when another app (e.g. a VPN/proxy daemon) is already holding 45678.
+pub fn create_discovery_socket() -> std::io::Result<(UdpSocket, u16)> {
+    match bind_discovery_socket(DISCOVERY_PORT) {
+        Ok(sock) => Ok((sock, DISCOVERY_PORT)),
+        Err(primary_err) => {
+            warn!(
+                "UDP discovery port {DISCOVERY_PORT} unavailable ({primary_err}); falling back to an ephemeral port"
+            );
+            let sock = bind_discovery_socket(0)?;
+            let actual_port = sock.local_addr()?.port();
+            info!("UDP discovery bound to fallback port {actual_port}");
+            Ok((sock, actual_port))
+        }
+    }
 }
 
 /// Collects (local_ipv4, directed_broadcast_ipv4) for every active non-loopback,
@@ -88,14 +106,18 @@ async fn broadcast_and_unicast(
     }
 
     // 3. Direct unicast to known peers so real-time status updates are never dropped by Wi-Fi filters
-    let peer_ips: Vec<Ipv4Addr> = {
+    let peer_targets: Vec<(Ipv4Addr, u16)> = {
         let map = peers.read().await;
         map.values()
-            .filter_map(|p| p.ip.parse::<Ipv4Addr>().ok())
+            .filter_map(|p| {
+                p.ip.parse::<Ipv4Addr>()
+                    .ok()
+                    .map(|ip| (ip, effective_discovery_port(p.discovery_port)))
+            })
             .collect()
     };
-    for ip in peer_ips {
-        let dst = SocketAddr::V4(SocketAddrV4::new(ip, DISCOVERY_PORT));
+    for (ip, port) in peer_targets {
+        let dst = SocketAddr::V4(SocketAddrV4::new(ip, port));
         let _ = main_socket.send_to(payload, dst).await;
     }
 }
@@ -103,6 +125,7 @@ async fn broadcast_and_unicast(
 pub fn spawn_discovery_tasks<F>(
     own_device_id: String,
     peers: PeerMap,
+    discovery_port: Arc<AtomicU16>,
     broadcast_notify: Arc<Notify>,
     mut suspend_rx: watch::Receiver<bool>,
     build_packet: F,
@@ -124,10 +147,10 @@ pub fn spawn_discovery_tasks<F>(
                 info!("UDP discovery resumed (foreground)");
             }
 
-            let socket = match create_discovery_socket() {
-                Ok(s) => Arc::new(s),
+            let (socket, bound_port) = match create_discovery_socket() {
+                Ok((s, port)) => (Arc::new(s), port),
                 Err(err) => {
-                    warn!("Failed to bind UDP discovery socket on port {DISCOVERY_PORT}: {err}");
+                    warn!("Failed to bind UDP discovery socket: {err}");
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
                         res = suspend_rx.changed() => {
@@ -139,6 +162,7 @@ pub fn spawn_discovery_tasks<F>(
                     }
                 }
             };
+            discovery_port.store(bound_port, Ordering::Relaxed);
 
             // Listener task with instant unicast reply to newly discovered peers
             let recv_sock = Arc::clone(&socket);
@@ -167,12 +191,15 @@ pub fn spawn_discovery_tasks<F>(
                                     SocketAddr::V4(v4) => v4.ip().to_string(),
                                     SocketAddr::V6(v6) => v6.ip().to_string(),
                                 };
-                                let peer = PeerDevice {
+                                let peer_discovery_port =
+                                    effective_discovery_port(packet.discovery_port);
+                                let mut peer = PeerDevice {
                                     device_id: packet.device_id.clone(),
                                     device_name: packet.device_name,
                                     os: packet.os,
                                     ip: ip_str,
                                     http_port: packet.http_port,
+                                    discovery_port: peer_discovery_port,
                                     mode: packet.mode,
                                     input_ready: packet.input_ready,
                                     force_active: packet.force_active,
@@ -183,19 +210,28 @@ pub fn spawn_discovery_tasks<F>(
                                     is_manual: false,
                                 };
 
-                                let is_new = {
+                                let should_reply = {
                                     let mut map = recv_peers.write().await;
-                                    let existed = map.contains_key(&packet.device_id);
+                                    let changed = match map.get(&packet.device_id) {
+                                        None => true,
+                                        Some(prev) => {
+                                            peer.is_manual = prev.is_manual;
+                                            prev.ip != peer.ip
+                                                || effective_discovery_port(prev.discovery_port)
+                                                    != peer_discovery_port
+                                        }
+                                    };
                                     map.insert(packet.device_id, peer);
-                                    !existed
+                                    changed
                                 };
 
-                                // Instantly unicast our own status back when we hear a new peer (<50ms discovery!)
-                                if is_new {
+                                // Instantly unicast our own status back when we hear a new peer
+                                // or a peer whose IP/discovery port changed (<50ms discovery!)
+                                if should_reply {
                                     if let SocketAddr::V4(v4) = src_addr {
                                         let reply_addr = SocketAddr::V4(SocketAddrV4::new(
                                             *v4.ip(),
-                                            DISCOVERY_PORT,
+                                            peer_discovery_port,
                                         ));
                                         let reply_pkt = recv_build_packet();
                                         if let Ok(reply_bytes) = serde_json::to_vec(&reply_pkt) {
